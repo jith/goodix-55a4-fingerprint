@@ -1,4 +1,4 @@
-From 0bf3a0da0cbee6d56ec52b6fcf465dd4e19446bd Mon Sep 17 00:00:00 2001
+From 686ef30babcf4d0b7f0fa55a68c315789a088ff8 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Mon, 14 Sep 2026 15:35:20 +0530
 Subject: [PATCH] goodix55x4: Windows-style FDT capture flow for universal
@@ -6,10 +6,10 @@ Subject: [PATCH] goodix55x4: Windows-style FDT capture flow for universal
 
 ---
  libfprint/drivers/goodixtls/goodix.c     |   12 +-
- libfprint/drivers/goodixtls/goodix55x4.c | 1072 +++++++++++++++++-----
+ libfprint/drivers/goodixtls/goodix55x4.c | 1055 +++++++++++++++++-----
  libfprint/fpi-print.c                    |    9 +-
  libfprint/sigfm/sigfm.cpp                |   15 +-
- 4 files changed, 896 insertions(+), 212 deletions(-)
+ 4 files changed, 879 insertions(+), 212 deletions(-)
 
 diff --git a/libfprint/drivers/goodixtls/goodix.c b/libfprint/drivers/goodixtls/goodix.c
 index 417a37c..3575a18 100644
@@ -41,10 +41,10 @@ index 417a37c..3575a18 100644
  
  static void
 diff --git a/libfprint/drivers/goodixtls/goodix55x4.c b/libfprint/drivers/goodixtls/goodix55x4.c
-index 636b6e1..753124c 100644
+index 636b6e1..22e5c2a 100644
 --- a/libfprint/drivers/goodixtls/goodix55x4.c
 +++ b/libfprint/drivers/goodixtls/goodix55x4.c
-@@ -53,17 +53,82 @@
+@@ -53,17 +53,85 @@
    (GOODIX55X4_HEIGHT * GOODIX55X4_SCAN_WIDTH) / 4 * 6
  #define GOODIX55X4_CAP_FRAMES 1 // Number of frames we capture per swipe
  
@@ -131,14 +131,17 @@ index 636b6e1..753124c 100644
 +#define GOODIX55X4_BASE_RISE_PERCENT 102
 +#define GOODIX55X4_BASE_WAIT_READS 6
 +#define GOODIX55X4_ENROLL_LIFT_READS 4 // ~1.1 s before "remove finger" in enroll
-+#define GOODIX55X4_VERIFY_LIFT_READS 55 // ~15 s before "remove finger" in verify
++// fprintd restarts verify and its pre-enroll duplicate check on a retry report
++// (device.c verify_cb / enroll_identify_cb), so asking early is safe and keeps
++// repeated touches from looking like a dead reader while the base recovers.
++#define GOODIX55X4_VERIFY_LIFT_READS 8 // ~2 s before "remove finger" in verify/identify
 +#define GOODIX55X4_LIFT_WAIT_READS 20
 +// Debug aid: if this directory exists, every capture is saved there.
 +#define GOODIX55X4_DEBUG_DIR "/var/lib/fprint/debug"
  
  typedef unsigned short Goodix55X4Pix;
  
-@@ -73,7 +138,24 @@ struct _FpiDeviceGoodixTls55X4 {
+@@ -73,7 +141,23 @@ struct _FpiDeviceGoodixTls55X4 {
    guint8 *otp;
  
    GSList *frames;
@@ -160,11 +163,10 @@ index 636b6e1..753124c 100644
 +  GSource *settle_source;
 +  int settle_state;
 +  gboolean deactivating;
-+  gboolean rearm_after_lift; // identify: unclear capture ignored, wait and re-arm
  
    Goodix55X4Pix empty_img[GOODIX55X4_FRAME_SIZE];
  };
-@@ -96,6 +178,7 @@ enum activate_states {
+@@ -96,6 +180,7 @@ enum activate_states {
    ACTIVATE_CHECK_PSK,
    ACTIVATE_RESET,
    ACTIVATE_SET_MCU_IDLE,
@@ -172,7 +174,7 @@ index 636b6e1..753124c 100644
    ACTIVATE_SET_MCU_CONFIG,
    ACTIVATE_NUM_STATES,
  };
-@@ -109,6 +192,86 @@ static void check_none(FpDevice *dev, gpointer user_data, GError *error) {
+@@ -109,6 +194,86 @@ static void check_none(FpDevice *dev, gpointer user_data, GError *error) {
    fpi_ssm_next_state(user_data);
  }
  
@@ -259,7 +261,7 @@ index 636b6e1..753124c 100644
  static void check_firmware_version(FpDevice *dev, gchar *firmware,
                                     gpointer user_data, GError *error) {
    if (error) {
-@@ -119,7 +282,9 @@ static void check_firmware_version(FpDevice *dev, gchar *firmware,
+@@ -119,7 +284,9 @@ static void check_firmware_version(FpDevice *dev, gchar *firmware,
    fp_dbg("Device firmware: \"%s\"", firmware);
    g_print("%s\n", firmware);
  
@@ -270,7 +272,7 @@ index 636b6e1..753124c 100644
      g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
                  "Invalid device firmware: \"%s\"", firmware);
      fpi_ssm_mark_failed(user_data, error);
-@@ -302,15 +467,16 @@ static void activate_run_state(FpiSsm *ssm, FpDevice *dev) {
+@@ -302,15 +469,16 @@ static void activate_run_state(FpiSsm *ssm, FpDevice *dev) {
      goodix_send_mcu_switch_to_idle_mode(dev, 20, check_idle, ssm);
      break;
  
@@ -294,7 +296,7 @@ index 636b6e1..753124c 100644
      break;
  
      // case ACTIVATE_SET_POWERDOWN_SCAN_FREQUENCY:
-@@ -352,16 +518,13 @@ static void activate_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
+@@ -352,16 +520,13 @@ static void activate_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
  // ---- SCAN SECTION START ----
  
  enum SCAN_STAGES {
@@ -317,7 +319,7 @@ index 636b6e1..753124c 100644
    SCAN_STAGE_NUM,
  };
  
-@@ -493,107 +656,622 @@ postprocess_frame(Goodix55X4Pix frame[GOODIX55X4_FRAME_SIZE],
+@@ -493,107 +658,605 @@ postprocess_frame(Goodix55X4Pix frame[GOODIX55X4_FRAME_SIZE],
    return sum != 0;
  }
  
@@ -382,7 +384,8 @@ index 636b6e1..753124c 100644
 +  g_free(c);
 +  return res;
 +}
-+
+ 
+-} frame_processing_info;
 +// Turn a raw 12-bit capture into the 8-bit image given to the matcher.
 +// Tuned offline on labelled raw captures (index vs middle/thumb):
 +//  1. signed background difference (contact lowers the reading);
@@ -408,7 +411,13 @@ index 636b6e1..753124c 100644
 +    for (int x = 0; x < w; x++)
 +      f[y * w + x] -= row;
 +  }
-+
+ 
+-static void process_frame(Goodix55X4Pix *raw_frame,
+-                          frame_processing_info *info) {
+-  struct fpi_frame *frame =
+-      g_malloc(GOODIX55X4_FRAME_SIZE + sizeof(struct fpi_frame));
+-  postprocess_frame(raw_frame, info->dev->empty_img);
+-  squash_frame_linear(raw_frame, frame->data);
 +  gauss_blur(f, b, w, h, 4);
 +  for (int i = 0; i < n; i++) {
 +    hp[i] = f[i] - b[i];
@@ -439,20 +448,18 @@ index 636b6e1..753124c 100644
 +      out[i] = CLAMP(lround(v), 0, 255);
 +    }
  
--} frame_processing_info;
+-  *(info->frames) = g_slist_append(*(info->frames), frame);
 +  g_free(d);
 +  g_free(f);
 +  g_free(b);
 +  g_free(hp);
 +  g_free(sd);
-+}
+ }
  
--static void process_frame(Goodix55X4Pix *raw_frame,
--                          frame_processing_info *info) {
--  struct fpi_frame *frame =
--      g_malloc(GOODIX55X4_FRAME_SIZE + sizeof(struct fpi_frame));
--  postprocess_frame(raw_frame, info->dev->empty_img);
--  squash_frame_linear(raw_frame, frame->data);
+-static void save_frame(FpiDeviceGoodixTls55X4 *self, guint8 *raw) {
+-  Goodix55X4Pix *frame = malloc(GOODIX55X4_FRAME_SIZE * sizeof(Goodix55X4Pix));
+-  decode_frame(frame, raw);
+-  self->frames = g_slist_append(self->frames, frame);
 +static void box_blur(const double *in, double *out, int w, int h, int r) {
 +  double *integral = g_new0(double, (w + 1) * (h + 1));
 +  for (int y = 0; y < h; y++) {
@@ -472,9 +479,11 @@ index 636b6e1..753124c 100644
 +    }
 +  }
 +  g_free(integral);
-+}
+ }
  
--  *(info->frames) = g_slist_append(*(info->frames), frame);
+-static void retry_finger_poll(FpDevice *dev, gpointer user_data) {
+-  FpiSsm *ssm = user_data;
+-  fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
 +// Ridge detail: band-pass (3x3 minus 7x7 box blur) of the background-
 +// subtracted frame with each row's mean removed (sensor stripe pattern).
 +// Optionally also reports the touched share of the sensor (contact lowers
@@ -520,18 +529,16 @@ index 636b6e1..753124c 100644
 +  return sqrt(sum_sq / count);
  }
  
--static void save_frame(FpiDeviceGoodixTls55X4 *self, guint8 *raw) {
--  Goodix55X4Pix *frame = malloc(GOODIX55X4_FRAME_SIZE * sizeof(Goodix55X4Pix));
--  decode_frame(frame, raw);
--  self->frames = g_slist_append(self->frames, frame);
+-static void scan_on_read_img(FpDevice *dev, guint8 *data, guint16 len,
+-                             gpointer ssm, GError *err) {
+-  g_print("SCAN_ON_READ_IMG\n");
+-  if (err) {
+-    fpi_ssm_mark_failed(ssm, err);
 +static double frame_ridge_score(Goodix55X4Pix frame[GOODIX55X4_FRAME_SIZE],
 +                                Goodix55X4Pix background[GOODIX55X4_FRAME_SIZE]) {
 +  return frame_ridge_score_ex(frame, background, NULL, NULL);
- }
- 
--static void retry_finger_poll(FpDevice *dev, gpointer user_data) {
--  FpiSsm *ssm = user_data;
--  fpi_ssm_jump_to_state(ssm, SCAN_STAGE_SWITCH_TO_FDT_MODE);
++}
++
 +// Ridge-flow coherence of the normalized image (median over the touched area):
 +// ~0.7 for clear ridges; ~0.4-0.55 when sweat or heavy pressure fills the
 +// valleys and the image turns into blotches that don't match even each other.
@@ -590,13 +597,8 @@ index 636b6e1..753124c 100644
 +  g_free(gxy);
 +  g_free(t);
 +  return result;
- }
- 
--static void scan_on_read_img(FpDevice *dev, guint8 *data, guint16 len,
--                             gpointer ssm, GError *err) {
--  g_print("SCAN_ON_READ_IMG\n");
--  if (err) {
--    fpi_ssm_mark_failed(ssm, err);
++}
++
 +// Valley depth: 1 - (10th percentile of contact level / local contact level)
 +// inside the touched area. Clear captures ~0.20; sweat- or pressure-filled
 +// valleys ~0.12 (the ridge pattern is physically missing).
@@ -636,7 +638,7 @@ index 636b6e1..753124c 100644
 +      g_get_real_time() / G_USEC_PER_SEC, counter++);
 +  FILE *fd = fopen(path, "wb");
 +  if (!fd)
-+    return;
+     return;
 +  fprintf(fd, "P5\n%u %u\n255\n", img->width, img->height);
 +  fwrite(img->data, 1, img->width * img->height, fd);
 +  fclose(fd);
@@ -670,7 +672,7 @@ index 636b6e1..753124c 100644
 +  for (int i = 0; i < GOODIX55X4_FDT_AREAS; i++) {
 +    p[2 + 2 * i] = words[i] & 0xFF;
 +    p[3 + 2 * i] = words[i] >> 8;
-+  }
+   }
 +  return p;
 +}
 +
@@ -685,14 +687,14 @@ index 636b6e1..753124c 100644
 +  self->settle_source = NULL;
 +  fpi_ssm_jump_to_state(ssm, self->settle_state);
 +}
-+
+ 
 +// Delayed state change that deactivation can cancel.
 +static void jump_after_settle(FpDevice *dev, FpiSsm *ssm, int state) {
-+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
+   FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
 +  if (self->deactivating) {
 +    fpi_ssm_mark_completed(ssm);
-     return;
-   }
++    return;
++  }
 +  self->settle_state = state;
 +  self->settle_source =
 +      fpi_device_add_timeout(dev, GOODIX55X4_SETTLE_MS, on_settled, ssm, NULL);
@@ -730,10 +732,10 @@ index 636b6e1..753124c 100644
 +    sum += self->fdt_vals[i];
 +  return sum;
 +}
- 
++
 +static gboolean fdt_read_ok(FpDevice *dev, FpiSsm *ssm, guint8 *data,
 +                            guint16 len, GError *err) {
-   FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
++  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
 +  if (err) {
 +    fpi_ssm_mark_failed(ssm, err);
 +    return FALSE;
@@ -796,7 +798,7 @@ index 636b6e1..753124c 100644
 +    self->base_reads = 0;
 +    guint limit = action == FPI_DEVICE_ACTION_ENROLL ? GOODIX55X4_ENROLL_LIFT_READS
 +                                                     : GOODIX55X4_VERIFY_LIFT_READS;
-+    if (self->finger_reads < limit || action == FPI_DEVICE_ACTION_IDENTIFY) {
++    if (self->finger_reads < limit) {
 +      jump_after_settle(dev, ssm, SCAN_STAGE_FDT_MANUAL);
        return;
      }
@@ -963,16 +965,8 @@ index 636b6e1..753124c 100644
 +                                                        : "capture");
 +
 +  if (!usable) {
-+    g_object_unref(img);
-+    if (action == FPI_DEVICE_ACTION_IDENTIFY) {
-+      // fprintd also identifies for its duplicate check before enrolling, where
-+      // a retry report is not known to be handled: ignore the capture instead,
-+      // wait for the lift and arm again.
-+      self->rearm_after_lift = TRUE;
-+      fpi_ssm_jump_to_state(ssm, SCAN_STAGE_FDT_UP);
-+      return;
-+    }
 +    // Light, partial, late or smudged contact. For enroll, wait for the lift first.
++    g_object_unref(img);
 +    report_retry(dev, ssm, FP_DEVICE_RETRY_GENERAL, SCAN_STAGE_FDT_UP);
 +    return;
 +  }
@@ -992,24 +986,15 @@ index 636b6e1..753124c 100644
 +  if (err) {
 +    fpi_ssm_mark_failed(ssm, err);
 +    return;
-+  }
+   }
 +  if (scan_stopped(dev, ssm))
 +    return;
 +  g_print("Finger up\n");
-+  FpiDeviceGoodixTls55X4 *self = FPI_DEVICE_GOODIXTLS55X4(dev);
-+  if (self->rearm_after_lift) {
-+    self->rearm_after_lift = FALSE;
-+    self->base_reads = 0;
-+    self->finger_reads = 0;
-+    self->base_prev = 0;
-+    jump_after_settle(dev, ssm, SCAN_STAGE_FDT_MANUAL);
-+    return;
-   }
 +  jump_after_settle(dev, ssm, SCAN_STAGE_DONE);
  }
  
  gboolean save_image_to_pgm2(guchar *data, const char *path) {
-@@ -654,113 +1332,72 @@ gboolean save_image_to_pgm(FpImage *img, const char *path) {
+@@ -654,113 +1317,71 @@ gboolean save_image_to_pgm(FpImage *img, const char *path) {
    return TRUE;
  }
  
@@ -1138,8 +1123,7 @@ index 636b6e1..753124c 100644
 +
 +  case SCAN_STAGE_FDT_UP:
 +    // Verify/identify end after one capture; libfprint deactivates then.
-+    if (fpi_device_get_current_action(dev) != FPI_DEVICE_ACTION_ENROLL &&
-+        !self->rearm_after_lift) {
++    if (fpi_device_get_current_action(dev) != FPI_DEVICE_ACTION_ENROLL) {
 +      fpi_ssm_jump_to_state(ssm, SCAN_STAGE_DONE);
 +      break;
 +    }
@@ -1176,7 +1160,7 @@ index 636b6e1..753124c 100644
      fpi_image_device_report_finger_status(img_dev, FALSE);
      break;
    }
-@@ -792,18 +1429,16 @@ static void sleep_run_state(FpiSsm *ssm, FpDevice *dev) {
+@@ -792,18 +1413,16 @@ static void sleep_run_state(FpiSsm *ssm, FpDevice *dev) {
    }  
  }
  
@@ -1202,14 +1186,13 @@ index 636b6e1..753124c 100644
      return;
    }
    g_print("finished scan!");
-@@ -820,9 +1455,12 @@ static void sleep_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
+@@ -820,9 +1439,11 @@ static void sleep_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
  }
  
  static void scan_start(FpiDeviceGoodixTls55X4 *dev) {
 -  dev->poll_attempts = 0;
 -  fpi_ssm_start(fpi_ssm_new(FP_DEVICE(dev), scan_run_state, SCAN_STAGE_NUM),
 -                scan_complete);
-+  dev->rearm_after_lift = FALSE;
 +  dev->base_reads = 0;
 +  dev->finger_reads = 0;
 +  dev->base_prev = 0;
@@ -1218,7 +1201,7 @@ index 636b6e1..753124c 100644
  }
  
  static void sleep_start(FpDevice *dev, gpointer user_data) {
-@@ -860,6 +1498,7 @@ static void dev_deinit(FpImageDevice *img_dev) {
+@@ -860,6 +1481,7 @@ static void dev_deinit(FpImageDevice *img_dev) {
  
  static void dev_activate(FpImageDevice *img_dev) {
    FpDevice *dev = FP_DEVICE(img_dev);
@@ -1226,7 +1209,7 @@ index 636b6e1..753124c 100644
  
    fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
                  activate_complete);
-@@ -881,6 +1520,14 @@ static void dev_change_state(FpImageDevice *img_dev,
+@@ -881,6 +1503,14 @@ static void dev_change_state(FpImageDevice *img_dev,
  
  static void dev_deactivate(FpImageDevice *img_dev) {
    FpDevice *dev = FP_DEVICE(img_dev);
@@ -1241,7 +1224,7 @@ index 636b6e1..753124c 100644
    fpi_device_add_timeout(dev, 250, sleep_start, NULL, NULL);
  }
  
-@@ -888,6 +1535,11 @@ static void dev_deactivate(FpImageDevice *img_dev) {
+@@ -888,6 +1518,11 @@ static void dev_deactivate(FpImageDevice *img_dev) {
  
  static void fpi_device_goodixtls55x4_init(FpiDeviceGoodixTls55X4 *self) {
    self->frames = g_slist_alloc();
@@ -1253,7 +1236,7 @@ index 636b6e1..753124c 100644
  }
  
  static void
-@@ -904,11 +1556,19 @@ fpi_device_goodixtls55x4_class_init(FpiDeviceGoodixTls55X4Class *class) {
+@@ -904,11 +1539,19 @@ fpi_device_goodixtls55x4_class_init(FpiDeviceGoodixTls55X4Class *class) {
    dev_class->full_name = "Goodix TLS Fingerprint Sensor 55X4";
    dev_class->type = FP_DEVICE_TYPE_USB;
    dev_class->id_table = id_table;
