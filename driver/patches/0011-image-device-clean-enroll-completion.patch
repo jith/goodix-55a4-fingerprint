@@ -1,4 +1,4 @@
-From 842811d968ace6c1d9084db898e7d98dcd431a0f Mon Sep 17 00:00:00 2001
+From f4bd970f158a2456d2b0c9f2864787f00ffdb908 Mon Sep 17 00:00:00 2001
 From: Sreejith Krishnan <1450973+jith@users.noreply.github.com>
 Date: Tue, 15 Sep 2026 22:54:11 +0530
 Subject: [PATCH] image-device, print: clean enrollment completion
@@ -76,5 +76,5 @@ index 57924df..d6f65c7 100644
        else
          fp_image_device_enroll_maybe_await_finger_on (self);
 -- 
-2.55.0
+2.56.0
 

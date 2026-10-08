@@ -1,4 +1,4 @@
-From 686ef30babcf4d0b7f0fa55a68c315789a088ff8 Mon Sep 17 00:00:00 2001
+From dd4918e7267fd20f29697df0f015b84a3f0373d8 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Mon, 14 Sep 2026 15:35:20 +0530
 Subject: [PATCH] goodix55x4: Windows-style FDT capture flow for universal
@@ -6,10 +6,10 @@ Subject: [PATCH] goodix55x4: Windows-style FDT capture flow for universal
 
 ---
  libfprint/drivers/goodixtls/goodix.c     |   12 +-
- libfprint/drivers/goodixtls/goodix55x4.c | 1055 +++++++++++++++++-----
+ libfprint/drivers/goodixtls/goodix55x4.c | 1063 +++++++++++++++++-----
  libfprint/fpi-print.c                    |    9 +-
  libfprint/sigfm/sigfm.cpp                |   15 +-
- 4 files changed, 879 insertions(+), 212 deletions(-)
+ 4 files changed, 887 insertions(+), 212 deletions(-)
 
 diff --git a/libfprint/drivers/goodixtls/goodix.c b/libfprint/drivers/goodixtls/goodix.c
 index 417a37c..3575a18 100644
@@ -41,10 +41,10 @@ index 417a37c..3575a18 100644
  
  static void
 diff --git a/libfprint/drivers/goodixtls/goodix55x4.c b/libfprint/drivers/goodixtls/goodix55x4.c
-index 636b6e1..22e5c2a 100644
+index 636b6e1..716af92 100644
 --- a/libfprint/drivers/goodixtls/goodix55x4.c
 +++ b/libfprint/drivers/goodixtls/goodix55x4.c
-@@ -53,17 +53,85 @@
+@@ -53,17 +53,90 @@
    (GOODIX55X4_HEIGHT * GOODIX55X4_SCAN_WIDTH) / 4 * 6
  #define GOODIX55X4_CAP_FRAMES 1 // Number of frames we capture per swipe
  
@@ -126,6 +126,11 @@ index 636b6e1..22e5c2a 100644
 +// repeated quick touches).
 +#define GOODIX55X4_BASE_TYPICAL 4300
 +#define GOODIX55X4_BASE_MIN_PERCENT 94
++// A read this close to the finger-free reference is good enough to arm at once,
++// even right after a finger read. Without it, re-touching during the recovery
++// wait kept restarting it ("rising"), so touches after a failed match did
++// nothing for seconds (2026-10-07 22:57: 5.5 s of ignored touches).
++#define GOODIX55X4_BASE_GOOD_PERCENT 97
 +#define GOODIX55X4_BASE_FINGER_PERCENT 80
 +#define GOODIX55X4_BASE_DRIFT_PERCENT 90 // of BASE_TYPICAL: lowest accepted reference
 +#define GOODIX55X4_BASE_RISE_PERCENT 102
@@ -141,7 +146,7 @@ index 636b6e1..22e5c2a 100644
  
  typedef unsigned short Goodix55X4Pix;
  
-@@ -73,7 +141,23 @@ struct _FpiDeviceGoodixTls55X4 {
+@@ -73,7 +146,23 @@ struct _FpiDeviceGoodixTls55X4 {
    guint8 *otp;
  
    GSList *frames;
@@ -166,7 +171,7 @@ index 636b6e1..22e5c2a 100644
  
    Goodix55X4Pix empty_img[GOODIX55X4_FRAME_SIZE];
  };
-@@ -96,6 +180,7 @@ enum activate_states {
+@@ -96,6 +185,7 @@ enum activate_states {
    ACTIVATE_CHECK_PSK,
    ACTIVATE_RESET,
    ACTIVATE_SET_MCU_IDLE,
@@ -174,7 +179,7 @@ index 636b6e1..22e5c2a 100644
    ACTIVATE_SET_MCU_CONFIG,
    ACTIVATE_NUM_STATES,
  };
-@@ -109,6 +194,86 @@ static void check_none(FpDevice *dev, gpointer user_data, GError *error) {
+@@ -109,6 +199,86 @@ static void check_none(FpDevice *dev, gpointer user_data, GError *error) {
    fpi_ssm_next_state(user_data);
  }
  
@@ -261,7 +266,7 @@ index 636b6e1..22e5c2a 100644
  static void check_firmware_version(FpDevice *dev, gchar *firmware,
                                     gpointer user_data, GError *error) {
    if (error) {
-@@ -119,7 +284,9 @@ static void check_firmware_version(FpDevice *dev, gchar *firmware,
+@@ -119,7 +289,9 @@ static void check_firmware_version(FpDevice *dev, gchar *firmware,
    fp_dbg("Device firmware: \"%s\"", firmware);
    g_print("%s\n", firmware);
  
@@ -272,7 +277,7 @@ index 636b6e1..22e5c2a 100644
      g_set_error(&error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
                  "Invalid device firmware: \"%s\"", firmware);
      fpi_ssm_mark_failed(user_data, error);
-@@ -302,15 +469,16 @@ static void activate_run_state(FpiSsm *ssm, FpDevice *dev) {
+@@ -302,15 +474,16 @@ static void activate_run_state(FpiSsm *ssm, FpDevice *dev) {
      goodix_send_mcu_switch_to_idle_mode(dev, 20, check_idle, ssm);
      break;
  
@@ -296,7 +301,7 @@ index 636b6e1..22e5c2a 100644
      break;
  
      // case ACTIVATE_SET_POWERDOWN_SCAN_FREQUENCY:
-@@ -352,16 +520,13 @@ static void activate_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
+@@ -352,16 +525,13 @@ static void activate_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
  // ---- SCAN SECTION START ----
  
  enum SCAN_STAGES {
@@ -319,7 +324,7 @@ index 636b6e1..22e5c2a 100644
    SCAN_STAGE_NUM,
  };
  
-@@ -493,107 +658,605 @@ postprocess_frame(Goodix55X4Pix frame[GOODIX55X4_FRAME_SIZE],
+@@ -493,107 +663,608 @@ postprocess_frame(Goodix55X4Pix frame[GOODIX55X4_FRAME_SIZE],
    return sum != 0;
  }
  
@@ -778,8 +783,11 @@ index 636b6e1..22e5c2a 100644
 +  guint32 ref = self->base_max ? self->base_max : GOODIX55X4_BASE_TYPICAL;
 +  gboolean finger = base_is_finger(self, sum);
 +  gboolean low = sum * 100 < ref * GOODIX55X4_BASE_MIN_PERCENT;
++  // Back at the finger-free level: arm now, whatever the previous read was.
++  gboolean good = self->base_max &&
++                  sum * 100 >= self->base_max * GOODIX55X4_BASE_GOOD_PERCENT;
 +  // Still recovering (e.g. right after a lift): don't arm on a moving base.
-+  gboolean rising = self->base_prev &&
++  gboolean rising = !good && self->base_prev &&
 +                    sum * 100 > self->base_prev * GOODIX55X4_BASE_RISE_PERCENT;
 +  self->base_prev = sum;
 +  g_print("FDT base %u (reference %u)%s: %x %x %x %x %x %x %x %x %x %x %x %x\n",
@@ -994,7 +1002,7 @@ index 636b6e1..22e5c2a 100644
  }
  
  gboolean save_image_to_pgm2(guchar *data, const char *path) {
-@@ -654,113 +1317,71 @@ gboolean save_image_to_pgm(FpImage *img, const char *path) {
+@@ -654,113 +1325,71 @@ gboolean save_image_to_pgm(FpImage *img, const char *path) {
    return TRUE;
  }
  
@@ -1160,7 +1168,7 @@ index 636b6e1..22e5c2a 100644
      fpi_image_device_report_finger_status(img_dev, FALSE);
      break;
    }
-@@ -792,18 +1413,16 @@ static void sleep_run_state(FpiSsm *ssm, FpDevice *dev) {
+@@ -792,18 +1421,16 @@ static void sleep_run_state(FpiSsm *ssm, FpDevice *dev) {
    }  
  }
  
@@ -1186,7 +1194,7 @@ index 636b6e1..22e5c2a 100644
      return;
    }
    g_print("finished scan!");
-@@ -820,9 +1439,11 @@ static void sleep_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
+@@ -820,9 +1447,11 @@ static void sleep_complete(FpiSsm *ssm, FpDevice *dev, GError *error) {
  }
  
  static void scan_start(FpiDeviceGoodixTls55X4 *dev) {
@@ -1201,7 +1209,7 @@ index 636b6e1..22e5c2a 100644
  }
  
  static void sleep_start(FpDevice *dev, gpointer user_data) {
-@@ -860,6 +1481,7 @@ static void dev_deinit(FpImageDevice *img_dev) {
+@@ -860,6 +1489,7 @@ static void dev_deinit(FpImageDevice *img_dev) {
  
  static void dev_activate(FpImageDevice *img_dev) {
    FpDevice *dev = FP_DEVICE(img_dev);
@@ -1209,7 +1217,7 @@ index 636b6e1..22e5c2a 100644
  
    fpi_ssm_start(fpi_ssm_new(dev, activate_run_state, ACTIVATE_NUM_STATES),
                  activate_complete);
-@@ -881,6 +1503,14 @@ static void dev_change_state(FpImageDevice *img_dev,
+@@ -881,6 +1511,14 @@ static void dev_change_state(FpImageDevice *img_dev,
  
  static void dev_deactivate(FpImageDevice *img_dev) {
    FpDevice *dev = FP_DEVICE(img_dev);
@@ -1224,7 +1232,7 @@ index 636b6e1..22e5c2a 100644
    fpi_device_add_timeout(dev, 250, sleep_start, NULL, NULL);
  }
  
-@@ -888,6 +1518,11 @@ static void dev_deactivate(FpImageDevice *img_dev) {
+@@ -888,6 +1526,11 @@ static void dev_deactivate(FpImageDevice *img_dev) {
  
  static void fpi_device_goodixtls55x4_init(FpiDeviceGoodixTls55X4 *self) {
    self->frames = g_slist_alloc();
@@ -1236,7 +1244,7 @@ index 636b6e1..22e5c2a 100644
  }
  
  static void
-@@ -904,11 +1539,19 @@ fpi_device_goodixtls55x4_class_init(FpiDeviceGoodixTls55X4Class *class) {
+@@ -904,11 +1547,19 @@ fpi_device_goodixtls55x4_class_init(FpiDeviceGoodixTls55X4Class *class) {
    dev_class->full_name = "Goodix TLS Fingerprint Sensor 55X4";
    dev_class->type = FP_DEVICE_TYPE_USB;
    dev_class->id_table = id_table;
@@ -1321,5 +1329,5 @@ index 48843b7..ab9d0f5 100644
      const auto roi = cv::Mat::ones(cv::Size{enhanced.size[1], enhanced.size[0]}, CV_8UC1);
      std::vector<cv::KeyPoint> pts;
 -- 
-2.55.0
+2.56.0
 
